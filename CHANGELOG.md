@@ -4,6 +4,24 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.1.12.1-64bit (local fixes, not an official release)
+
+- Session is restored after a lost connection; previously the plugin stayed logged off until Galaxy was restarted.
+- A rejected logon no longer replaces the stored Steam ID with 0, and is retried on another server.
+- Revoked tokens open the login page; rate limits and other login errors are reported at once.
+- Checking a mobile confirmation too early no longer breaks the login.
+- Lost authentication is reported to Galaxy.
+- Malformed or unknown Steam messages no longer stop the connection.
+- Removed or hidden Steam products no longer delay the library by 90 seconds.
+- The hidden collection is recognized in every Steam language; collections with the same name are merged.
+- Friends, collections and game time imports can no longer hang.
+- Only owned games are announced while playing (not shared, demo or free weekend games).
+- "Shut down Steam" works from "Program Files (x86)".
+- Installed games missing from the Windows registry are detected.
+- Fixed cache push cooldown, unreadable cache handling, shutdown errors and the console window flash.
+
+---
+
 ## Version 2.1.12-64bit
 
 ### Added for Version 2.1.12-64bit

@@ -10,11 +10,23 @@ class TimesCache(ProtoCache):
         super(TimesCache, self).__init__()
         self._games_to_import = []
         self._times_imported = True
+        self._import_failed = False
 
     def start_game_times_import(self):
-        self._info_map = dict()
         self._times_imported = False
+        self._import_failed = False
         self._update_ready_state()
+
+    def abort_game_times_import(self):
+        if not self._times_imported:
+            logger.warning("Aborting game times import")
+            self._import_failed = True
+        self._times_imported = True
+        self._update_ready_state()
+
+    @property
+    def import_failed(self):
+        return self._import_failed
 
     @property
     def import_in_progress(self):

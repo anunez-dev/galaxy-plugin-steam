@@ -16,7 +16,6 @@ import ssl
 import webbrowser
 import time
 from functools import partial
-from contextlib import suppress
 from typing import List, Optional, NewType, Dict, AsyncGenerator, Any, Callable, Type
 
 import traceback
@@ -118,7 +117,7 @@ class SteamPlugin(Plugin):
         update_user_presence=self.update_user_presence
         add_game=self.add_game
 
-        return SteamNetworkBackend(http_client, ssl_context, persistent_storage_state, persistent_cache, update_user_presence, store_credentials, add_game)
+        return SteamNetworkBackend(http_client, ssl_context, persistent_storage_state, persistent_cache, update_user_presence, store_credentials, add_game, auth_lost_handler=self.lost_authentication)
 
     async def pass_login_credentials(self, step, credentials, cookies):
         result = await self._backend.pass_login_credentials(step, credentials, cookies)
@@ -144,14 +143,14 @@ class SteamPlugin(Plugin):
 
     async def shutdown(self):
         self._regmon.close()
-        await self._http_client.close()
-        await self._backend.shutdown()
+        if self.__backend is not None:
+            await self.__backend.shutdown()
 
-        with suppress(asyncio.CancelledError):
-            self._update_local_games_task.cancel()
-            self._pushing_cache_task.cancel()
-            await self._update_local_games_task
-            await self._pushing_cache_task
+        tasks = (self._update_local_games_task, self._pushing_cache_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self._http_client.close()
 
     async def get_owned_games(self) -> List[Game]:
         return await self._backend.get_owned_games()
@@ -237,8 +236,8 @@ class SteamPlugin(Plugin):
         await asyncio.sleep(COOLDOWN_TIME)
 
     async def _push_cache(self):
-        self.push_cache()
         self._persistent_storage_state.modified = False
+        self.push_cache()
         await asyncio.sleep(COOLDOWN_TIME)
 
     def tick(self):
@@ -252,7 +251,7 @@ class SteamPlugin(Plugin):
             self._update_local_games_task = asyncio.create_task(self._update_local_games())
 
         if self._pushing_cache_task.done() and self._persistent_storage_state.modified:
-            self._pushing_cache = asyncio.create_task(self._push_cache())
+            self._pushing_cache_task = asyncio.create_task(self._push_cache())
 
     async def get_local_games(self) -> List[LocalGame]:
         loop = asyncio.get_running_loop()
@@ -306,7 +305,7 @@ class SteamPlugin(Plugin):
             return
         if is_windows():
             exe = get_client_executable()
-            if exe is None or not os.path.exists(exe) or not exe.endswith(".exe"):
+            if exe is None or not os.path.exists(exe) or not exe.lower().endswith(".exe"):
                 return
 
             if not _is_safe_executable_path(exe):
@@ -332,7 +331,9 @@ def _is_safe_executable_path(exe_path: str) -> bool:
             return False
         if ".." in normalized_path or "~" in normalized_path:
             return False
-        suspicious_chars = ['&', '|', ';', '`', '$', '(', ')', '<', '>', '"', "'"]
+        # Parentheses are legitimate: Steam's default folder is "Program Files (x86)".
+        # The path is executed without a shell, so they have no special meaning.
+        suspicious_chars = ['&', '|', ';', '`', '$', '<', '>', '"', "'"]
         if any(char in normalized_path for char in suspicious_chars):
             return False
         if not os.path.isfile(normalized_path):

@@ -23,6 +23,10 @@ CANONICAL_APP_ID_ALIASES = {
 }
 
 
+# Shared redistributables have an app manifest but are not a game.
+NON_GAME_APP_IDS = {"228980"}
+
+
 def normalize_app_id(app_id: str) -> str:
     return CANONICAL_APP_ID_ALIASES.get(str(app_id), str(app_id))
 
@@ -62,7 +66,8 @@ class CaseInsensitiveDict(dict):
 
 
 def load_vdf(path: str) -> Dict[str, Any]:
-    return vdf.load(open(path, encoding="utf-8", errors="replace"), mapper=CaseInsensitiveDict)
+    with open(path, encoding="utf-8", errors="replace") as vdf_file:
+        return vdf.load(vdf_file, mapper=CaseInsensitiveDict)
 
 
 winreg: Any = None
@@ -158,20 +163,32 @@ def local_games_list():
     try:
         library_folders = get_library_folders()
         logger.debug("Checking library folders: %s", str(library_folders))
-        apps_ids = get_installed_games(library_folders)
         app_states = get_app_states_from_registry(registry_apps_as_dict())
-        for app_id in apps_ids:
-            if app_id in seen_app_ids:
+        for manifest_path in get_app_manifests(library_folders):
+            app_id = app_id_from_manifest_path(manifest_path)
+            if not app_id or app_id in seen_app_ids or app_id in NON_GAME_APP_IDS:
                 continue
             seen_app_ids.add(app_id)
             app_state = app_states.get(app_id)
             if app_state is None:
-                continue
+                # Steam does not always create the registry entry (e.g. moved libraries).
+                if not is_fully_installed(manifest_path):
+                    continue
+                app_state = LocalGameState.Installed
             local_game = LocalGame(app_id, app_state)
             local_games.append(local_game)
-    except:
+    except Exception:
         logger.exception("Failed to get local games list")
     return local_games
+
+
+def is_fully_installed(manifest_path: str) -> bool:
+    try:
+        flags = int(load_vdf(manifest_path)["AppState"]["StateFlags"])
+        return bool(flags & StateFlags.FullyInstalled.value)
+    except Exception as e:
+        logger.warning("Cannot parse %s: %r", manifest_path, e)
+        return False
 
 
 def get_state_changes(old_list, new_list):

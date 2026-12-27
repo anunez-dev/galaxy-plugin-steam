@@ -94,9 +94,11 @@ class GamesCache(ProtoCache):
         apps = self._apps_added
         self._apps_added = []
         games = []
+        owned = {appid for license_ in self._storing_map.licenses if not license_.shared for appid in license_.app_ids}
         for app in apps:
             self._sent_apps.append(app)
-            if app.type == "game":
+            # Shared, demo or free weekend games being played are reported here too, but are not owned.
+            if app.type == "game" and app.appid in owned:
                 games.append(app)
         return games
 
@@ -219,4 +221,4 @@ class GamesCache(ProtoCache):
             app.appid = str(app.appid)
             if app.parent is not None:
                 app.parent = str(app.parent)
-        logging.info(f"Loaded games from cache {self._storing_map}")
+        logger.info("Loaded %d licenses and %d apps from cache", len(self._storing_map.licenses), len(self._storing_map.apps))

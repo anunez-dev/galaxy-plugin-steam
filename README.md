@@ -1,5 +1,8 @@
 # Steam Integration Plugin for GOG Galaxy 2.1+ (64-bit)
 
+> [!IMPORTANT]
+> Unofficial modified version of [melcom-creations/galaxy-integration-steam](https://github.com/melcom-creations/galaxy-integration-steam) 2.1.12. See the first entry of [CHANGELOG.md](CHANGELOG.md) for the changes. To install it, close GOG Galaxy and run `instalar.ps1`; the installation links below lead to the original version.
+
 This plugin imports your Steam library into GOG Galaxy 2.1+ 64-bit. Based on the original community integration, it has been updated for the current GOG Galaxy client and Python 3.13, with improved support for large libraries.
 
 > **☕ Optional support**

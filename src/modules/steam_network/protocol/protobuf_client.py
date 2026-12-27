@@ -12,6 +12,8 @@ import base64
 
 import vdf
 
+from galaxy.api.jsonrpc import ApplicationError
+from websockets.exceptions import ConnectionClosed
 from websockets.legacy.client import WebSocketClientProtocol
 
 from .consts import EMsg, EResult, EAccountType, EFriendRelationship, EPersonaState
@@ -81,6 +83,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 LOG_SENSITIVE_DATA = False
 MAX_INFLIGHT_JOBS = 8
+JOB_POLL_INTERVAL = 1
 ACHIEVEMENT_RESPONSE_TIMEOUT = 30
 MAX_ACHIEVEMENT_ATTEMPTS = 3
 ACHIEVEMENT_RETRY_DELAY = 2
@@ -230,9 +233,9 @@ class ProtobufClient:
             try:
                 # Receive in the owning task: cancellation cannot leave a child
                 # recv() behind to compete with the next connection attempt.
-                async with asyncio.timeout(10):
+                async with asyncio.timeout(JOB_POLL_INTERVAL):  # new jobs wait at most this long
                     packet = await self._socket.recv()
-                await self._process_packet(packet)
+                await self._process_packet_safely(packet)
             except asyncio.TimeoutError:
                 pass
             except asyncio.CancelledError: #occurs when we cancel the recv. only should occur if the socket is closing anyway.
@@ -622,11 +625,21 @@ class ProtobufClient:
             logger.info("[Out] %s (%dB)", repr(emsg), len(data))
         await self._socket.send(data)
 
+    async def _process_packet_safely(self, packet):
+        """One message we cannot understand must not take the whole connection down."""
+        try:
+            await self._process_packet(packet)
+        except (ConnectionClosed, ApplicationError):
+            raise
+        except Exception:
+            logger.exception("Ignoring Steam message that could not be processed")
+
     async def _process_packet(self, packet):
         package_size = len(packet)
         logger.debug("Processing packet of %d bytes", package_size)
         if package_size < 8:
             logger.warning("Package too small, ignoring...")
+            return
         raw_emsg = struct.unpack("<I", packet[:4])[0]
         emsg: int = raw_emsg & ~self._PROTO_MASK
         if raw_emsg & self._PROTO_MASK != 0:
@@ -638,7 +651,8 @@ class ProtobufClient:
                     logger.info("New session id: %d", header.client_sessionid)
                     self._session_id = header.client_sessionid
                 if self._session_id != header.client_sessionid:
-                    logger.warning('Received session_id %s while client one is %s', header.client_sessionId, self._session_id)
+                    logger.warning('Received session_id %s while client one is %s', header.client_sessionid, self._session_id)
+                    self._session_id = header.client_sessionid
             await self._process_message(emsg, header, packet[8 + header_len:])
         else:
             logger.warning("Packet for %d -> EMsg.%s with extended header - ignoring", emsg, EMsg(emsg).name)
@@ -685,7 +699,7 @@ class ProtobufClient:
         size_bytes = 4
         while offset + size_bytes <= data_size:
             size = struct.unpack("<I", data[offset:offset + size_bytes])[0]
-            await self._process_packet(data[offset + size_bytes:offset + size_bytes + size])
+            await self._process_packet_safely(data[offset + size_bytes:offset + size_bytes + size])
             offset += size_bytes + size
         logger.debug("Finished processing message Multi")
 
@@ -701,8 +715,8 @@ class ProtobufClient:
         message.ParseFromString(body)
         result = message.eresult
 
-        assert self._heartbeat_task is not None
-        self._heartbeat_task.cancel()
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
 
         if self.log_off_handler is not None:
             await self.log_off_handler(result)
@@ -751,7 +765,11 @@ class ProtobufClient:
             if user.HasField("avatar_hash"):
                 user_info.avatar_hash = user.avatar_hash
             if user.HasField("persona_state"):
-                user_info.state = EPersonaState(user.persona_state)
+                try:
+                    user_info.state = EPersonaState(user.persona_state)
+                except ValueError:
+                    logger.warning("Unknown persona state %s", user.persona_state)
+                    user_info.state = EPersonaState.Online
             if user.HasField("gameid"):
                 user_info.game_id = user.gameid
                 rich_presence: Dict[str, str] = {}
@@ -820,22 +838,19 @@ class ProtobufClient:
 
             for info in packages:
                 package_id = str(info.packageid)
-                package_content = vdf.binary_loads(info.buffer[4:])
-                package = package_content.get(package_id)
-                if package is None:
-                    parsed_packages.append((package_id, []))
-                    continue
-
-                app_ids = [
-                    str(app)
-                    for app in package.get('appids', {}).values()
-                ]
+                try:
+                    package = vdf.binary_loads(info.buffer[4:]).get(package_id) or {}
+                    app_ids = [str(app) for app in package.get('appids', {}).values()]
+                except Exception:
+                    logger.exception("Cannot parse package %s", package_id)
+                    app_ids = []
                 parsed_packages.append((package_id, app_ids))
 
             for info in apps:
-                app_content = vdf.loads(info.buffer[:-1].decode('utf-8', 'replace'))
-                appid = str(app_content['appinfo']['appid'])
+                appid = str(info.appid)
+                app_content = None
                 try:
+                    app_content = vdf.loads(info.buffer[:-1].decode('utf-8', 'replace'))
                     type_ = app_content['appinfo']['common']['type'].lower()
                     title = app_content['appinfo']['common']['name']
                     parent = None
@@ -848,8 +863,8 @@ class ProtobufClient:
                     if type_ == 'game':
                         logger.debug(f"Retrieved game {title}")
                     parsed_apps.append((appid, title, type_, parent))
-                except KeyError:
-                    logger.warning(f"Unrecognized app structure {app_content}")
+                except Exception as e:
+                    logger.warning("Unrecognized structure of app %s (%r): %s", appid, e, app_content)
                     parsed_apps.append((appid, 'unknown', 'unknown', None))
 
             return parsed_packages, parsed_apps
@@ -861,6 +876,10 @@ class ProtobufClient:
             message.packages,
             message.apps,
         )
+        # Steam reports removed or hidden products separately. They have to be marked
+        # as processed too, otherwise the library waits for them until it times out.
+        parsed_packages.extend((str(package_id), []) for package_id in message.unknown_packageids)
+        parsed_apps.extend((str(appid), 'unknown', 'unknown', None) for appid in message.unknown_appids)
 
         apps_to_request = set()
         for package_id, app_ids in parsed_packages:
@@ -952,9 +971,13 @@ class ProtobufClient:
                     continue
                 try:
                     loaded_val = json.loads(entry.value)
-                    self.collections['collections'][loaded_val['name']] = loaded_val['added']
-                except:
-                    pass
+                    added = loaded_val['added']
+                    # The name of this built-in collection depends on the Steam language ("Ocultos", "Versteckt"...).
+                    is_hidden = loaded_val.get('id') == 'hidden' or entry.key == 'user-collections.hidden'
+                    name = 'hidden' if is_hidden else loaded_val['name']
+                    self.collections['collections'].setdefault(name, []).extend(added)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    pass  # not a collection, or a dynamic one without explicit games
         self.collections['event'].set()
 
     async def _process_service_method_response(self, target_job_name, target_job_id, eresult, body):
@@ -986,4 +1009,4 @@ class ProtobufClient:
             await self._process_auth_poll_status(eresult, body)
         else:
             logger.warning("Unparsed message, no idea what it is. Tell me")
-            logger.warning("job name: \"" + target_job_name + "\"")
+            logger.warning("job name: %r", target_job_name)

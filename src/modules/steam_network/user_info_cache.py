@@ -196,4 +196,6 @@ class UserInfoCache:
         self._steam_id = None 
         self._account_username = None 
         self._persona_name = None 
-        self._access_token  = None 
+        self._access_token  = None
+        self._changed = False
+        self.initialized.clear()

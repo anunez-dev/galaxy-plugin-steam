@@ -23,6 +23,7 @@ from .enums import TwoFactorMethod, UserActionRequired, to_TwoFactorWithMessage,
 from .utils import get_os, translate_error
 from .machine_id import machine_id
 
+from galaxy.api.errors import BackendTimeout
 from rsa import PublicKey
 
 from .protocol.messages.steammessages_auth_pb2 import (
@@ -38,6 +39,18 @@ from .protocol.messages.steammessages_player_pb2 import (
 
 logger = logging.getLogger(__name__)
 PICS_PACKAGE_BATCH_SIZE = 1000
+COLLECTIONS_TIMEOUT = 60
+# The refresh token is no longer valid: the user has to log in again.
+REJECTED_TOKEN_RESULTS = (
+    EResult.AccessDenied,
+    EResult.Expired,
+    EResult.InvalidPassword,
+    EResult.Revoked,
+    EResult.InvalidLoginAuthCode,
+    EResult.ExpiredLoginAuthCode,
+    EResult.AccountLogonDenied,
+    EResult.AccountLoginDeniedNeedTwoFactor,
+)
 
 class ProtocolClient:
     _STATUS_FLAG = 1106
@@ -144,7 +157,7 @@ class ProtocolClient:
             spk = SteamPublicKey(PublicKey(mod, exp), timestamp)
         else:
             pass #probably should get the EResult for bad username separetely from the else, but for now this will work. 
-        if self._rsa_future is not None:
+        if self._rsa_future is not None and not self._rsa_future.done():
             self._rsa_future.set_result((result, spk))
         else:
             logger.warning("NO RSA FUTURE SET")
@@ -183,7 +196,7 @@ class ProtocolClient:
 
             data = SteamPollingData(message.client_id, message.steamid, message.request_id, message.interval, allowables_with_message, message.extended_error_message)
 
-        if self._login_future is not None:
+        if self._login_future is not None and not self._login_future.done():
             self._login_future.set_result((result, data))
         else:
             logger.warning("NO LOGIN FUTURE SET")
@@ -212,7 +225,7 @@ class ProtocolClient:
         return ret_code
 
     async def _two_factor_update_handler(self, result: EResult, agreement_session_url:str):
-        if self._two_factor_future is not None:
+        if self._two_factor_future is not None and not self._two_factor_future.done():
             self._two_factor_future.set_result(result)
         else:
             logger.warning("NO TWO FACTOR FUTURE SET")
@@ -263,7 +276,7 @@ class ProtocolClient:
             raise translate_error(result)
 
     async def _poll_handler(self, result: EResult, message : CAuthentication_PollAuthSessionStatus_Response):
-        if self._poll_future is not None:
+        if self._poll_future is not None and not self._poll_future.done():
             self._poll_future.set_result((result, message))
         else:
             logger.warning("NO FUTURE SET")
@@ -280,14 +293,14 @@ class ProtocolClient:
         (result, steam_id) = await self._token_login_future
         self._token_login_future = None
 
-        if (steam_id is not None and self._user_info_cache.steam_id != steam_id):
+        # A rejected logon carries steam id 0, which must not replace the real one.
+        if (result == EResult.OK and steam_id and self._user_info_cache.steam_id != steam_id):
             self._user_info_cache.steam_id = steam_id
 
         if result == EResult.OK:
             self._auth_lost_handler = auth_lost_handler
-        elif result == EResult.AccessDenied:
-            return UserActionRequired.InvalidAuthData
-        elif result == EResult.Expired:
+        elif result in REJECTED_TOKEN_RESULTS:
+            logger.warning(f"Steam rejected the refresh token: {result}")
             return UserActionRequired.InvalidAuthData
         else:
             logger.warning(f"authenticate_token failed with code: {result}")
@@ -296,12 +309,13 @@ class ProtocolClient:
         return UserActionRequired.NoActionRequired
 
     async def _login_token_handler(self, result: EResult, steam_id : Optional[int], account_id: Optional[int]):
-        if self._token_login_future is not None:
+        if self._token_login_future is not None and not self._token_login_future.done():
             self._token_login_future.set_result((result, steam_id))
         else:
             # sometimes Steam sends LogOnResponse message even if plugin didn't send LogOnRequest
             # known example is LogOnResponse with result=EResult.TryAnotherCM
-            raise translate_error(result)
+            if result != EResult.OK:
+                raise translate_error(result)
 
     async def import_game_stats(self, game_ids):
         await self.cancel_game_stats_import()
@@ -325,7 +339,10 @@ class ProtocolClient:
 
     async def retrieve_collections(self):
         self._protobuf_client.job_list.insert(0, {"job_name": "import_collections"})
-        await self._protobuf_client.collections['event'].wait()
+        try:
+            await asyncio.wait_for(self._protobuf_client.collections['event'].wait(), COLLECTIONS_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise BackendTimeout()
         collections = self._protobuf_client.collections['collections'].copy()
         self._protobuf_client.collections['event'].clear()
         self._protobuf_client.collections['collections'] = dict()

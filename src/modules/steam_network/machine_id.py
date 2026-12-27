@@ -9,6 +9,9 @@ import subprocess
 
 logger = logging.getLogger(__name__)
 
+# Do not flash a console window over the desktop or a running game.
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 # Cache for system ID to avoid repeated system calls
 _system_id_cache = None
 
@@ -62,7 +65,8 @@ def __system_id_windows_powershell_fallback() -> bytes:
              "(Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID"],
             capture_output=True,
             text=True,
-            timeout=10
+            timeout=10,
+            creationflags=_NO_WINDOW
         )
 
         if result.returncode != 0:
@@ -98,7 +102,8 @@ def __system_id_impl() -> bytes:
                     ["wmic", "csproduct", "get", "UUID", "/format:list"],
                     capture_output=True,
                     text=True,
-                    timeout=10
+                    timeout=10,
+                    creationflags=_NO_WINDOW
                 )
             except FileNotFoundError:
                 # wmic.exe has been removed from some current Windows builds

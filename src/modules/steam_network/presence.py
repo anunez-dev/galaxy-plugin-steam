@@ -32,13 +32,13 @@ async def _translate_presence(user_info, status : str , token_list):
                         for param in params:
                             if "%"+param.lower()+"%" in status.lower():
                                 param_replace = re.compile(re.escape("%"+param+"%"), re.IGNORECASE)
-                                status = param_replace.sub(user_info.rich_presence.get(param), status)
+                                status = param_replace.sub(lambda _: user_info.rich_presence.get(param), status)
                                 replaced = True
 
                         for token in token_list.tokens:
-                            if re.findall(rf'{token.name.lower()}(\s|#|%|\Z)', status.lower()):
+                            if re.findall(rf'{re.escape(token.name.lower())}(\s|#|%|\Z)', status.lower()):
                                 token_replace = re.compile(rf'{re.escape(token.name)}(\s|#|%|\Z)', re.IGNORECASE)
-                                status = token_replace.sub(token.value, status)
+                                status = token_replace.sub(lambda _: token.value, status)
                                 replaced = True
                                 break
 

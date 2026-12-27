@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import logging
 import ssl
 from contextlib import suppress
@@ -60,6 +61,8 @@ logger = logging.getLogger(__name__)
 
 
 GAME_CACHE_IS_READY_TIMEOUT = 90
+AUTH_STEP_TIMEOUT = 60
+GAME_TIMES_TIMEOUT = 120
 USER_INFO_CACHE_INITIALIZED_TIMEOUT = 30
 
 GAME_DOES_NOT_SUPPORT_LAST_PLAYED_VALUE = 86400
@@ -90,7 +93,8 @@ def avatar_url_from_avatar_hash(a_hash: str):
 class SteamNetworkBackend(BackendInterface):
     def __init__(self, http_client: HttpClient, ssl_context: ssl.SSLContext,
                  persistent_storage_state: PersistentCacheState, persistent_cache: Dict[str, Any], update_user_presence: Callable[[str, UserPresence], None],
-                 store_credentials: Callable[[Dict[str, Any]], None], add_game: Callable[[Game], None]):
+                 store_credentials: Callable[[Dict[str, Any]], None], add_game: Callable[[Game], None],
+                 auth_lost_handler: Optional[Callable[[], None]] = None):
 
         self._add_game : Callable[[Game], None] = add_game
         self._persistent_cache : Dict[str, Any] = persistent_cache
@@ -131,7 +135,10 @@ class SteamNetworkBackend(BackendInterface):
             self._authentication_cache,
             self._user_info_cache,
             local_machine_cache,
+            auth_lost_handler,
         )
+        self._steam_run_task: Optional[Task] = None
+        self._auth_call_ids = itertools.count(1)
 
         self._update_owned_games_task : Task[None] = asyncio.create_task(asyncio.sleep(0))
         self._owned_games_parsed : bool = False
@@ -141,7 +148,11 @@ class SteamNetworkBackend(BackendInterface):
 
     def _load_persistent_cache(self):
         if "games" in self._persistent_cache:
-            self._games_cache.loads(self._persistent_cache["games"])
+            try:
+                self._games_cache.loads(self._persistent_cache["games"])
+            except Exception:
+                # The library is simply downloaded again.
+                logger.exception("Ignoring unreadable games cache")
 
     # Key used to persist the credential-encryption key (see UserInfoCache /
     # SecureCredentialStorage.resolve_key_v3) across plugin restarts, so it
@@ -163,6 +174,8 @@ class SteamNetworkBackend(BackendInterface):
         await self._cancel_task(self._steam_run_task)
 
     async def _cancel_task(self, task):
+        if task is None:
+            return
         with suppress(asyncio.CancelledError):
             task.cancel()
             await task
@@ -180,8 +193,8 @@ class SteamNetworkBackend(BackendInterface):
         for i, game in enumerate(new_games):
             self._add_game(
                 Game(
-                    game.appid,
-                    game.title,
+                    normalize_app_id(game.appid),
+                    get_display_title(normalize_app_id(game.appid), game.title),
                     [],
                     license_info=LicenseInfo(LicenseType.SinglePurchase),
                 )
@@ -193,20 +206,36 @@ class SteamNetworkBackend(BackendInterface):
         if self._update_owned_games_task.done() and self._owned_games_parsed:
             self._update_owned_games_task = asyncio.create_task(self._update_owned_games())
 
-        if self._user_info_cache.changed:
+        if self._user_info_cache.changed and self._user_info_cache.is_initialized():
             self._store_credentials(self._user_info_cache.to_dict())
 
     # authentication
 
-    async def _get_websocket_auth_step(self) -> UserActionRequired:
+    async def _request_auth_step(self, call: Dict[str, Any]) -> UserActionRequired:
+        """Send one auth call to the websocket client and wait for its answer.
+
+        Calls are numbered so an answer that arrives after we gave up waiting
+        cannot be mistaken for the answer to a later call.
+        """
+        call_id = next(self._auth_call_ids)
+        self._websocket_client.submit_auth_call({**call, 'id': call_id})
+        answers = self._websocket_client.communication_queues["plugin"]
+
+        async def matching_answer():
+            while True:
+                answer = await answers.get()
+                if answer.get('id') == call_id:
+                    return answer
+
         try:
-            result = await asyncio.wait_for(
-                self._websocket_client.communication_queues["plugin"].get(), 60
-            )
-            logger.info("plugin received: " + pformat(result))
-            return result["auth_result"]
+            result = await asyncio.wait_for(matching_answer(), AUTH_STEP_TIMEOUT)
         except asyncio.TimeoutError:
+            self._websocket_client.abandon_auth_call(call_id)
             raise BackendTimeout()
+        logger.info("plugin received: " + pformat(result))
+        if result.get('error') is not None:
+            raise result['error']
+        return result["auth_result"]
 
     def _get_mobile_confirm_kwargs(self, allowed_methods: List[tuple[TwoFactorMethod, str]]):
         fallbackData = {}
@@ -257,8 +286,7 @@ class SteamNetworkBackend(BackendInterface):
         user = params["username"][0]
         pws = self.sanitize_string(params["password"][0])
 
-        await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.RSA_AND_LOGIN, 'username' : user, 'password' : pws })
-        result = await self._get_websocket_auth_step()
+        result = await self._request_auth_step({'mode': AuthCall.RSA_AND_LOGIN, 'username' : user, 'password' : pws })
         if (result == UserActionRequired.NoActionConfirmLogin):
             # This response still requires confirmation, so continue with the confirmation flow.
             return await self._handle_steam_guard_none()
@@ -287,8 +315,7 @@ class SteamNetworkBackend(BackendInterface):
         if ("code" not in params):
             return next_step_response_simple(fallback, True)
         code = params["code"][0].strip()
-        await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.UPDATE_TWO_FACTOR, 'two-factor-code' : code, 'two-factor-method' : method })
-        result = await self._get_websocket_auth_step()
+        result = await self._request_auth_step({'mode': AuthCall.UPDATE_TWO_FACTOR, 'two-factor-code' : code, 'two-factor-method' : method })
         if (result == UserActionRequired.NoActionConfirmLogin):
             return await self._handle_steam_guard_check(fallback, False)
         elif (result == UserActionRequired.TwoFactorExpired):
@@ -335,10 +362,7 @@ class SteamNetworkBackend(BackendInterface):
         If the poll fails with the Result "Expired", returns UserActionRequired.TwoFactorExpired
         If the poll otherwise fails, it return UserActionRequired.InvalidAuthData
         """
-        await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.POLL_TWO_FACTOR, 'is-confirm' : is_confirm})
-
-        # The poll can return either a completed login or a confirmation step that is still pending.
-        return await self._get_websocket_auth_step()
+        return await self._request_auth_step({'mode': AuthCall.POLL_TWO_FACTOR, 'is-confirm' : is_confirm})
 
     async def _finish_auth_process(self) -> Authentication:
         """ Essentially, call the classic Client.Login and get all the messages back we normally would.
@@ -346,8 +370,7 @@ class SteamNetworkBackend(BackendInterface):
 
         """
         if (self._user_info_cache.is_initialized()):
-            await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.TOKEN})
-            result = await self._get_websocket_auth_step()
+            result = await self._request_auth_step({'mode': AuthCall.TOKEN})
             if (result != UserActionRequired.NoActionRequired):
                 logger.warning("Unexpected Action Required after normal login. Nothing to fall back to")
                 raise UnknownBackendResponse()
@@ -358,7 +381,9 @@ class SteamNetworkBackend(BackendInterface):
             raise UnknownBackendResponse()
 
     async def authenticate(self, stored_credentials=None):
-        self._steam_run_task = asyncio.create_task(self._websocket_client.run())
+        # Galaxy may authenticate again after an error; never run two clients at once.
+        if self._steam_run_task is None or self._steam_run_task.done():
+            self._steam_run_task = asyncio.create_task(self._websocket_client.run())
         if stored_credentials is None:
             return next_step_response_simple(DisplayUriHelper.LOGIN)
         else:
@@ -376,8 +401,7 @@ class SteamNetworkBackend(BackendInterface):
                 self._store_credentials(migrated_creds)
 
         if (self._user_info_cache.is_initialized()):
-            await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.TOKEN})
-            result = await self._get_websocket_auth_step()
+            result = await self._request_auth_step({'mode': AuthCall.TOKEN})
             if (result != UserActionRequired.NoActionRequired):
                 logger.info("Unexpected Action Required after token login. " + str(result) + ". Can be caused when credentials expire or are deactivated. Falling back to normal login")
                 self._user_info_cache.Clear()
@@ -606,8 +630,13 @@ class SteamNetworkBackend(BackendInterface):
         else:
             logger.info("Game stats import already in progress")
         await self._times_cache.wait_ready(
-            10 * 60
+            GAME_TIMES_TIMEOUT
         )  # Do not block later imports if one of the responses never arrives.
+        if self._times_cache.import_in_progress:
+            # No answer: release the import so the next synchronization can ask again.
+            self._times_cache.abort_game_times_import()
+        if self._times_cache.import_failed:
+            raise BackendTimeout()
         logger.info("Finished game times context prepare")
 
     async def get_game_time(self, game_id: str, context: Dict[int, int]) -> GameTime:
@@ -657,9 +686,10 @@ class SteamNetworkBackend(BackendInterface):
 
     @staticmethod
     def _galaxy_user_info_from_user_info(user_id, user_info):
-        avatar_url = avatar_url_from_avatar_hash(user_info.avatar_hash.hex())
+        avatar_hash = user_info.avatar_hash.hex() if user_info.avatar_hash else NO_AVATAR_SET
+        avatar_url = avatar_url_from_avatar_hash(avatar_hash)
         profile_link = STEAMCOMMUNITY_PROFILE_BASE_URL + user_id
-        return UserInfo(user_id, user_info.name, avatar_url, profile_link)
+        return UserInfo(user_id, user_info.name or user_id, avatar_url, profile_link)
 
     async def prepare_user_presence_context(self, user_ids: List[str]) -> Any:
         return await self._websocket_client.get_friends_info(user_ids)

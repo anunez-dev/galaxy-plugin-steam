@@ -60,9 +60,14 @@ def get_os() -> EOSType:
 
 def translate_error(result: EResult):
     if isinstance(result, int):
-        result = EResult(result)
+        try:
+            result = EResult(result)
+        except ValueError:
+            logger.error("Unknown Steam result: %d", result)
+            return UnknownError(data={"result": int(result)})
     logger.error("Error Received: " + result.name)
-    assert result != EResult.OK
+    if result == EResult.OK:  # e.g. a regular log off initiated by the server
+        return BackendNotAvailable(data={"result": result})
     data = {
         "result": result
     }
@@ -136,7 +141,7 @@ _NEXT_STEP = {
 }
 
 def next_step_response_simple(display: DisplayUriHelper, errored:bool = False, **kwargs) -> NextStep:
-    next_step = _NEXT_STEP
+    next_step = dict(_NEXT_STEP)
     next_step['start_uri'] = display.GetStartUri(errored, **kwargs)
     next_step['end_uri_regex'] = display.GetEndUriRegex()
 

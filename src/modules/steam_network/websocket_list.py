@@ -32,6 +32,9 @@ class WebSocketList:
     def add_server_to_ignored(self, socket_addr: str, timeout_sec: int):
         self._servers_blacklist[self.__host_name(socket_addr)] = current_time() + timeout_sec
 
+    def clear_ignored(self):
+        self._servers_blacklist.clear()
+
     async def _fetch_new_list(self, cell_id: int) -> List[str]:
         servers = await self._http_client.get_servers(cell_id)
         logger.debug("Got servers from backend: %s", str(servers))
