@@ -1,7 +1,7 @@
 # Steam Integration Plugin for GOG Galaxy 2.1+ (64-bit)
 
 > [!IMPORTANT]
-> Unofficial modified version of [melcom-creations/galaxy-integration-steam](https://github.com/melcom-creations/galaxy-integration-steam) 2.1.12. See the first entry of [CHANGELOG.md](CHANGELOG.md) for the changes. To install it, close GOG Galaxy and run `instalar.ps1`; the installation links below lead to the original version.
+> Unofficial modified version of [melcom-creations/galaxy-integration-steam](https://github.com/melcom-creations/galaxy-integration-steam) 2.1.12. See the first entry of [CHANGELOG.md](CHANGELOG.md) for the changes. Please report problems of this version [here](https://github.com/anunez-dev/galaxy-plugin-steam/issues), not to the original author.
 
 This plugin imports your Steam library into GOG Galaxy 2.1+ 64-bit. Based on the original community integration, it has been updated for the current GOG Galaxy client and Python 3.13, with improved support for large libraries.
 
@@ -28,25 +28,19 @@ The steps below are for Windows. Dependencies are bundled; no separate Python in
 
 ## 📦 Installation
 
-### 🔄 Automatic Installation with Plugin Updater (Recommended)
+1. Close GOG Galaxy completely, including the system tray application.
+2. Download the ZIP of the [latest release](https://github.com/anunez-dev/galaxy-plugin-steam/releases/latest) and extract all of it.
+3. Double-click `Instalar.cmd`. It moves the previous version to your Documents folder and copies the new one.
 
-Use the [melcom GOG Galaxy Plugin Updater](https://github.com/melcom-creations/galaxy-integrations-64bit/tree/main/tools/melcom-galaxy_plugin_updater) to install or update the integration.
-
-1. Download and extract the Plugin Updater.
-2. Double-click `update-plugins.bat`.
-3. Select your preferred language and follow the displayed instructions.
-
-When installing the Steam integration, the updater can also offer optional automatic startup support for [Steam Achievement Notifier](https://github.com/SteamAchievementNotifier/SteamAchievementNotifier).
+The melcom Plugin Updater installs the original version, not this one.
 
 ### 📂 Manual Installation
 
-1. Close GOG Galaxy completely, including the system tray application.
-2. Download the [latest release package](https://github.com/melcom-creations/galaxy-integration-steam/releases/latest).
-3. Extract the plugin folder from the ZIP archive into:
+Instead of step 3, copy the plugin folder of the ZIP into:
 
-   ```text
-   %localappdata%\GOG.com\Galaxy\plugins\installed\
-   ```
+```text
+%localappdata%\GOG.com\Galaxy\plugins\installed\
+```
 
 Place `manifest.json` directly inside this folder, without an extra nested plugin folder:
 

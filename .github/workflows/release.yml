@@ -1,0 +1,22 @@
+# Publishes a release when the version of src/manifest.json is a new one.
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 empaquetar.py
+      - run: |
+          tag=$(cat dist/etiqueta.txt)
+          if gh release view "$tag" >/dev/null 2>&1; then echo "$tag is already published"; exit 0; fi
+          gh release create "$tag" dist/*.zip --target "$GITHUB_SHA" --title "$tag" --notes-file dist/notas.md
